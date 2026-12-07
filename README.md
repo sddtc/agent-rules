@@ -12,13 +12,11 @@ When a call is denied, the agent gets the reason as the tool result ("PR #240 ha
 
 ## Why
 
-I wrote "at most 3 review rounds per PR" and "no mutation testing" in my agent instructions. One session later:
+One session in a personal project spawned 85 subagents and cost $93; 60 of them were reviews, $63, and one PR got 6 review rounds. "Merge once it passes verification" had been read as "merge once every review finding is fixed."
 
-- 85 subagents, $93. 60 of them were reviews, $63.
-- PR #240 got 6 review rounds.
-- The agent wrote "do not run mutation testing" into its plan, then ran it twice.
+So I wrote the limits into my delivery playbook: at most three review rounds per PR, no mutation testing unless asked. The session rewriting that playbook wrote "don't run mutation testing" into it and then ran mutation testing twice.
 
-The rules were written down. Nothing was counting. `agent-rules replay` with the default limits on a month of sessions in my personal repos (14 sessions, 13,367 tool calls):
+Written rules get loaded every session. Nothing counts them. `agent-rules replay` with the default limits on a month of sessions in my personal repos (14 sessions, 13,367 tool calls):
 
 ```
 subagents per session (sessions that spawned any: 9): median 22, p90 355, max 355
