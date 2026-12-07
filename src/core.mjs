@@ -1,49 +1,18 @@
-// Judge one tool call against the written rules, given what this session has already done.
-// event: { toolName, toolInput, agentId }   state: { reviews: { "<pr>": n } }   config below.
-
-export const DEFAULT_CONFIG = {
-	maxReviewsPerPr: 3, // one full review + one incremental review after each of the two fix-forwards Autopilot-full allows
-	// Review subagents for the same PR spawned this close together are seats of one round.
-	sameRoundMs: 2 * 60 * 1000,
-	allowedReviewSkills: ["pstack:interrogate"],
-	allowMutation: false,
-};
+// Judge one tool call against the limits and rules, given what has already happened.
+// event: { toolName, toolInput, at (ms), repo }
+// state: { spawns: n, reviews: { "<repo>#<pr>": { rounds, lastAt } } }
 
 const REVIEW_TASK = /评审|复审|审查|review|interrogate/i;
-// "修复 PR #240 评审发现" mentions review but is a fix task.
-const WORK_TASK = /修复|实现|fix|implement|address/i;
-// A review of what merging main or resolving a conflict brought in is required by the delivery
-// playbook after every merge-in, so it does not use up the PR's review rounds.
-const MERGE_IN_REVIEW = /合入\s*main|冲突|merge[- ]?in|merged? main|conflict/i;
-const MUTATION = /变异测试|mutation[- ]?test|改坏|stryker|mutmut|cargo[- ]mutants/i;
-// "也不做变异测试" or "no mutation testing" forbids it; strip those before looking for a request.
-const NEGATED_MUTATION = /(?:不做|不要做|不要|别做|别|禁止|无需|不需要|不用|不跑|不进行|\bno\b|\bdon't\b|\bdo not\b|\bwithout\b|\bskip\b)\s*(?:做|跑|进行|any\s+|run\s+|do\s+)?(?:变异测试|mutation[- ]?test\w*)/gi;
-
-export function asksForMutation(text) {
-	return MUTATION.test(text.replace(NEGATED_MUTATION, ""));
-}
-// Only a mutation tool run as a command counts, at the start of the command or after ; & | or a newline,
-// optionally through npx/pnpm/yarn/python -m. The tool's name inside quotes or a prompt does not.
-const MUTATION_COMMAND = /(?:^|[;&|\n]\s*)(?:(?:npx|pnpm(?:\s+(?:exec|dlx))?|yarn|bunx|python3?\s+-m)\s+)?(?:stryker|@stryker-mutator\/\S+|mutmut|cargo\s+mutants)\b/i;
-// The part of a shell command that runs: heredoc bodies and quoted strings are data, not commands.
-export function executableText(command) {
-	return command
-		.replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, "<<heredoc")
-		.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''");
-}
-const SKILL_REF =/\b([a-z0-9][\w.-]*:[\w.-]*review[\w.-]*)\b/gi;
+// "Fix the review findings on PR 240" mentions review but is a fix task; "Review PR 312 fix" is a review.
+const WORK_TASK = /^\s*(?:修复|实现|fix|implement|address)/i;
+// Reviewing what a merge from main or a conflict resolution brought in does not use up the PR's rounds.
+const MERGE_IN_REVIEW = /合入\s*main|冲突|merge[- ]?in|merged? main|merge into|conflict/i;
 
 export function prNumbers(text) {
 	return [...new Set([...text.matchAll(/(?:#|(?:^|[^a-z])PR[\s_#-]*)(\d+)/gi)].map((m) => m[1]))];
 }
 
-function reviewSkillsOutsideList(text, config) {
-	return [...new Set([...text.matchAll(SKILL_REF)].map((m) => m[1]))].filter(
-		(name) => !config.allowedReviewSkills.includes(name)
-	);
-}
-
-// The PRs a review subagent spawn counts against, or [] when the call is not one.
+// The PRs a subagent spawn reviews, or [] when the spawn is not a review.
 export function reviewedPrs(event) {
 	const description = event.toolInput?.description || "";
 	return event.toolName === "Agent" && REVIEW_TASK.test(description) && !WORK_TASK.test(description) && !MERGE_IN_REVIEW.test(description)
@@ -51,64 +20,69 @@ export function reviewedPrs(event) {
 		: [];
 }
 
-// Every rule the call breaks, in the order the hook reports them.
-export function violations(event, state, config = DEFAULT_CONFIG) {
-	const { toolName, toolInput = {} } = event;
+// The part of a shell command that runs: heredoc bodies and quoted strings are data, not commands.
+export function executableText(command) {
+	return command
+		.replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, "<<heredoc")
+		.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''");
+}
+
+function textFor(rule, { toolName, toolInput }) {
+	if (rule.tool !== toolName) return null;
+	if (toolName === "Agent") return `${toolInput.description || ""}\n${toolInput.prompt || ""}`;
+	if (toolName === "Bash") return executableText(toolInput.command || "");
+	return toolInput.skill || "";
+}
+
+const key = (event, pr) => `${event.repo || "?"}#${pr}`;
+const newRound = (prev, at, config) => !prev || at - prev.lastAt > config.sameRoundMinutes * 60 * 1000;
+
+// Every rule the call breaks, in the order they are reported.
+export function violations(event, state, config) {
 	const found = [];
-
-	if (toolName === "Agent") {
-		const description = toolInput.description || "";
-		const prompt = toolInput.prompt || "";
-		if (!config.allowMutation && asksForMutation(prompt)) {
-			found.push(deny("no-mutation", "任务说明要求做变异测试（改坏代码看测试变红）。规则：除非用户要求，不做变异测试。删掉这一项再派。"));
+	if (event.toolName === "Agent") {
+		const max = config.maxSubagentsPerSession;
+		if (max != null && (state.spawns || 0) >= max) {
+			found.push({
+				rule: "max-subagents",
+				reason: `This session has already started ${state.spawns} subagents; the limit is ${max}. Stop spawning, finish with what you have, and tell the user what is left.`,
+			});
 		}
-		const outside = reviewSkillsOutsideList(prompt, config);
-		if (outside.length) {
-			found.push(deny("review-skill", `任务说明指定了 ${outside.join("、")}。规则：评审用 ${config.allowedReviewSkills.join("、")}。`));
-		}
-		const over = reviewedPrs(event).find((pr) => state.reviews[pr] && startsNewRound(state.reviews[pr], event.at, config) && state.reviews[pr].rounds >= config.maxReviewsPerPr);
+		const limit = config.maxReviewRoundsPerPr;
+		const over = limit == null ? null : reviewedPrs(event).find((pr) => {
+			const prev = state.reviews[key(event, pr)];
+			return prev && newRound(prev, event.at, config) && prev.rounds >= limit;
+		});
 		if (over) {
-			found.push(deny("max-reviews", `PR #${over} 已经评审了 ${state.reviews[over].rounds} 轮，上限是 ${config.maxReviewsPerPr} 轮。规则：到上限就停下，把剩下的发现记成后续工单，交给用户决定。如果这一轮是因为新增行为、重新设计或大幅新增的 diff 需要再做完整评审，也先停下告诉用户，由用户决定是否放行。`));
+			found.push({
+				rule: "max-review-rounds",
+				reason: `PR #${over} has had ${state.reviews[key(event, over)].rounds} review rounds; the limit is ${limit}. Stop reviewing, file the remaining findings as follow-ups, and let the user decide.`,
+			});
 		}
 	}
-
-	if (toolName === "Skill") {
-		const outside = reviewSkillsOutsideList(toolInput.skill || "", config);
-		if (outside.length) {
-			found.push(deny("review-skill", `调用了 ${outside[0]}。规则：评审用 ${config.allowedReviewSkills.join("、")}。`));
+	for (const rule of config.patterns) {
+		const text = textFor(rule, event);
+		if (text != null && rule.match.test(rule.ignore ? text.replace(rule.ignore, "") : text)) {
+			found.push({ rule: rule.id, reason: rule.message });
 		}
 	}
-
-	if (toolName === "Bash" && !config.allowMutation && MUTATION_COMMAND.test(executableText(toolInput.command || ""))) {
-		found.push(deny("no-mutation", "这是变异测试工具。规则：除非用户要求，不做变异测试。"));
-	}
-
 	return found;
 }
 
-// What the hook does: deny on the first broken rule, otherwise allow and count the review.
-export function judge(event, state, config = DEFAULT_CONFIG) {
-	const [first] = violations(event, state, config);
-	if (first) return first;
-	record(event, state, config);
-	return { kind: "allow" };
-}
-
-// event.at is the call time in ms. A review counts as a new round unless it follows the last one within sameRoundMs.
-export function record(event, state, config = DEFAULT_CONFIG) {
+// Count what a call that went ahead did.
+export function record(event, state, config) {
+	if (event.toolName !== "Agent") return;
+	state.spawns = (state.spawns || 0) + 1;
 	for (const pr of reviewedPrs(event)) {
-		const prev = state.reviews[pr];
-		state.reviews[pr] = {
-			rounds: (prev?.rounds || 0) + (startsNewRound(prev, event.at, config) ? 1 : 0),
-			lastAt: event.at,
-		};
+		const prev = state.reviews[key(event, pr)];
+		state.reviews[key(event, pr)] = { rounds: (prev?.rounds || 0) + (newRound(prev, event.at, config) ? 1 : 0), lastAt: event.at };
 	}
 }
 
-function startsNewRound(prev, at, config) {
-	return !prev || at - prev.lastAt > config.sameRoundMs;
-}
-
-function deny(rule, reason) {
-	return { kind: "deny", rule, reason };
+// What the hook does: deny on the first broken rule, otherwise allow and count the call.
+export function judge(event, state, config) {
+	const [first] = violations(event, state, config);
+	if (first) return { kind: "deny", ...first };
+	record(event, state, config);
+	return { kind: "allow" };
 }

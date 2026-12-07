@@ -1,7 +1,10 @@
 {
 	"name": "agent-rules",
-	"private": true,
+	"version": "0.1.0",
+	"description": "Hard limits for coding agents (review rounds per PR, subagents per session), enforced at the moment the agent acts. A PreToolUse hook for Claude Code and Codex.",
 	"type": "module",
+	"bin": { "agent-rules": "bin/agent-rules.mjs" },
 	"scripts": { "test": "node --test" },
-	"engines": { "node": ">=20" }
+	"engines": { "node": ">=20" },
+	"license": "MIT"
 }

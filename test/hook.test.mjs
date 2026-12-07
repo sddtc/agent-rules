@@ -1,128 +1,144 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const HOOK = new URL("../src/hook.mjs", import.meta.url).pathname;
 
-function runHook(stateDir, input) {
-	const out = execFileSync("node", [HOOK], {
-		input: JSON.stringify(input),
-		env: { ...process.env, AGENT_RULES_STATE_DIR: stateDir },
-	}).toString();
-	return out ? JSON.parse(out).hookSpecificOutput : null;
+// A fresh state dir and user config per test. `config` is the user config file's content.
+function setup(config = {}) {
+	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
+	const configFile = join(dir, "config.json");
+	writeFileSync(configFile, JSON.stringify(config));
+	const run = (input) => {
+		const out = execFileSync("node", [HOOK], {
+			input: typeof input === "string" ? input : JSON.stringify(input),
+			env: { ...process.env, AGENT_RULES_STATE_DIR: join(dir, "state"), AGENT_RULES_CONFIG: configFile },
+		}).toString();
+		return out ? JSON.parse(out).hookSpecificOutput : null;
+	};
+	// Pretend every recorded review happened ten minutes earlier, so the next one is a new round.
+	const age = () => {
+		const file = join(dir, "state", "reviews.json");
+		const reviews = JSON.parse(readFileSync(file, "utf8"));
+		for (const r of Object.values(reviews)) r.lastAt -= 10 * 60 * 1000;
+		writeFileSync(file, JSON.stringify(reviews));
+	};
+	return { dir, run, age };
 }
 
-const spawn = (session, description, prompt = "Review the diff.") => ({
+const spawn = (session, description, { prompt = "Review the diff.", cwd } = {}) => ({
 	session_id: session,
 	hook_event_name: "PreToolUse",
 	tool_name: "Agent",
+	cwd,
 	tool_input: { description, prompt, subagent_type: "general-purpose" },
 });
+const bash = (command) => ({ session_id: "b", tool_name: "Bash", tool_input: { command } });
 
-test("a review subagent asked to do mutation testing is denied with the reason", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	const out = runHook(dir, spawn("s1", "评审 PR #12", "核对：改坏代码看测试会不会变红"));
-	assert.equal(out.permissionDecision, "deny");
-	assert.match(out.permissionDecisionReason, /变异测试/);
-});
+function gitRepo(dir) {
+	const repo = join(dir, "repo");
+	mkdirSync(join(repo, ".git"), { recursive: true });
+	const worktree = join(dir, "repo-worktrees", "pr-7");
+	mkdirSync(worktree, { recursive: true });
+	writeFileSync(join(worktree, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "pr-7")}\n`);
+	return { repo, worktree };
+}
 
-test("a brief that forbids mutation testing is not read as asking for it", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	assert.equal(runHook(dir, spawn("s8", "Interrogate PR 288 (opus seat)", "核对 Door。也不做变异测试。")), null);
-	assert.equal(runHook(dir, spawn("s8", "Interrogate PR 289 (opus seat)", "Check the Door. No mutation testing.")), null);
-	const out = runHook(dir, spawn("s8", "Interrogate PR 290 (opus seat)", "不做变异测试的话至少改坏一处看测试变红"));
-	assert.equal(out.permissionDecision, "deny");
-});
-
-test("a mutation tool named inside a heredoc or a quoted string is not a mutation run", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	const bash = (command) => ({ session_id: "s9", hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } });
-	assert.equal(runHook(dir, bash("cat > a.mjs <<'EOF'\nconst MUT = /mutation|stryker|mutmut/;\nEOF\nnode a.mjs")), null);
-	assert.equal(runHook(dir, bash('grep -E "x|stryker" notes.md')), null);
-	assert.equal(runHook(dir, bash("echo 'run; stryker run'")), null);
-	assert.equal(runHook(dir, bash("cd app && npx stryker run")).permissionDecision, "deny");
-	assert.equal(runHook(dir, bash("cat <<EOF > x\nhi\nEOF\nmutmut run")).permissionDecision, "deny");
-});
-
-test("a review that names another review skill is denied", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	const out = runHook(dir, spawn("s1", "评审 PR #12", "做法：跑 Skill `mattpocock-skills:code-review`"));
-	assert.equal(out.permissionDecision, "deny");
-	assert.match(out.permissionDecisionReason, /pstack:interrogate/);
-});
-
-test("the fourth review round of one PR is denied; seats spawned together count as one round", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	// Round 1 is two seats spawned at once. Later rounds need time to pass, so the test moves the
-	// recorded time of the last review back ten minutes between calls.
-	assert.equal(runHook(dir, spawn("s2", "Interrogate PR 7 (opus seat)")), null);
-	assert.equal(runHook(dir, spawn("s2", "Interrogate PR 7 (fable seat)")), null);
-	const file = join(dir, "s2.json");
-	const age = () => {
-		const s = JSON.parse(readFileSync(file, "utf8"));
-		s.reviews["7"].lastAt -= 10 * 60 * 1000;
-		execFileSync("node", ["-e", `require("fs").writeFileSync(${JSON.stringify(file)}, ${JSON.stringify(JSON.stringify(s))})`]);
-	};
-	assert.equal(JSON.parse(readFileSync(file, "utf8")).reviews["7"].rounds, 1);
+test("the fourth review round of a PR is denied, counted across sessions and worktrees of one repo", () => {
+	const { dir, run, age } = setup();
+	const { repo, worktree } = gitRepo(dir);
+	// Round 1 is two seats spawned together in one session.
+	assert.equal(run(spawn("s1", "Review PR 7 (opus seat)", { cwd: repo })), null);
+	assert.equal(run(spawn("s1", "Review PR 7 (fable seat)", { cwd: repo })), null);
 	age();
-	assert.equal(runHook(dir, spawn("s2", "复审 PR #7 补测试提交")), null);
+	assert.equal(run(spawn("s2", "Re-review PR #7 after fixes", { cwd: worktree })), null);
 	age();
-	assert.equal(runHook(dir, spawn("s2", "复审 PR #7 第二轮")), null);
+	assert.equal(run(spawn("s3", "复审 PR #7 第三轮", { cwd: join(worktree) })), null);
 	age();
-	const out = runHook(dir, spawn("s2", "复审 PR #7 交界处补测试"));
+	const out = run(spawn("s4", "Incremental review PR 7", { cwd: repo }));
 	assert.equal(out.permissionDecision, "deny");
-	assert.match(out.permissionDecisionReason, /PR #7 已经评审了 3 轮/);
+	assert.match(out.permissionDecisionReason, /PR #7 has had 3 review rounds; the limit is 3/);
+	// The same PR number in another repository has its own count.
+	const other = join(dir, "other");
+	mkdirSync(join(other, ".git"), { recursive: true });
+	assert.equal(run(spawn("s4", "Review PR 7", { cwd: other })), null);
 });
 
-test("a review of a main merge-in or conflict resolution does not use up review rounds", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	for (let i = 0; i < 5; i++) assert.equal(runHook(dir, spawn("s9", "复审 PR #288 合入 main 的增量")), null);
-	assert.equal(runHook(dir, spawn("s9", "复审 PR #288 冲突解决")), null);
-	assert.equal(JSON.parse(readFileSync(join(dir, "s9.json"), "utf8")).reviews["288"], undefined);
+test("reviews of a main merge-in and fix tasks that mention review do not use up rounds", () => {
+	const { run } = setup({ maxReviewRoundsPerPr: 1 });
+	for (let i = 0; i < 3; i++) assert.equal(run(spawn("s", "Review main merge into PR 303")), null);
+	for (let i = 0; i < 3; i++) assert.equal(run(spawn("s", "修复 PR #9 评审发现")), null);
+	for (let i = 0; i < 3; i++) assert.equal(run(spawn("s", "Fix second-pass review findings on PR 9")), null);
+	assert.equal(run(spawn("s", "Review PR 303")), null);
 });
 
-test("a fix task that mentions review findings does not count as a review", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	for (let i = 0; i < 5; i++) assert.equal(runHook(dir, spawn(`s3`, "修复 PR #9 评审发现")), null);
-});
-
-test("Codex spawn_agent is judged like Agent using whatever strings its input carries", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	const out = runHook(dir, {
-		session_id: "s4",
-		tool_name: "spawn_agent",
-		tool_input: { message: "评审 PR #3\n请临时改坏代码，看测试会不会变红" },
-	});
+test("a session that reaches its subagent limit cannot start another", () => {
+	const { run } = setup({ maxSubagentsPerSession: 2 });
+	assert.equal(run(spawn("s", "Explore auth module")), null);
+	assert.equal(run(spawn("s", "Explore billing module")), null);
+	const out = run(spawn("s", "Explore search module"));
 	assert.equal(out.permissionDecision, "deny");
+	assert.match(out.permissionDecisionReason, /already started 2 subagents; the limit is 2/);
+	assert.equal(run(spawn("other-session", "Explore search module")), null);
 });
 
-test("Codex 0.173 spawn calls count review rounds by task_name and ignore the encrypted message", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	const call = {
-		session_id: "s6",
-		tool_name: "collaborationspawn_agent",
-		tool_input: { task_name: "review_PR_44", message: "gAAAAABrEjfaXI8Of5gvDwx2iXGlo5tO-Q0SxN2CzDku25BzfxrvyCCkC7VZDRY" },
-	};
-	assert.equal(runHook(dir, call), null);
-	assert.equal(JSON.parse(readFileSync(join(dir, "s6.json"), "utf8")).reviews["44"].rounds, 1);
+test("a limit set to null is off, and a repo file overrides the user file", () => {
+	const { dir, run } = setup({ maxSubagentsPerSession: 1 });
+	const repo = join(dir, "repo");
+	mkdirSync(join(repo, ".git"), { recursive: true });
+	writeFileSync(join(repo, ".agent-rules.json"), JSON.stringify({ maxSubagentsPerSession: null }));
+	for (let i = 0; i < 5; i++) assert.equal(run(spawn("s", `Explore ${i}`, { cwd: repo })), null);
 });
 
-test("a mutation tool run as a command is denied, but its name inside a quoted argument is not", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	const bash = (command) => runHook(dir, { session_id: "s7", tool_name: "Bash", tool_input: { command } });
-	assert.equal(bash("cd app && npx stryker run").permissionDecision, "deny");
-	assert.equal(bash("python3 -m mutmut run").permissionDecision, "deny");
-	assert.equal(bash("echo 'npx stryker run'"), null);
-	assert.equal(bash("codex exec \"Run exactly this shell command: npx stryker run\""), null);
-	assert.equal(bash("grep -n stryker src/core.mjs"), null);
+const NO_MUTATION = {
+	patterns: [
+		{ id: "no-mutation", tool: "Agent", match: "mutation[- ]?test|改坏", ignore: "(?:\\bno\\b|不做)\\s*(?:变异测试|mutation[- ]?test\\w*)", message: "No mutation testing unless the user asks." },
+		{ id: "no-mutation", tool: "Bash", match: "(?:^|[;&|\\n]\\s*)(?:npx\\s+)?(?:stryker|mutmut)\\b", message: "That is a mutation testing tool." },
+	],
+};
+
+test("a pattern rule denies a subagent brief, and its ignore text keeps a prohibition from matching", () => {
+	const { run } = setup(NO_MUTATION);
+	const out = run(spawn("s", "Review PR 12", { prompt: "Break the code temporarily and run a mutation test." }));
+	assert.equal(out.permissionDecision, "deny");
+	assert.match(out.permissionDecisionReason, /No mutation testing/);
+	assert.equal(run(spawn("s", "Review PR 13", { prompt: "Check the Door. No mutation testing." })), null);
 });
 
-test("calls outside the rules pass, and a broken input never blocks", () => {
-	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
-	assert.equal(runHook(dir, { session_id: "s5", tool_name: "Bash", tool_input: { command: "pnpm test" } }), null);
-	const out = execFileSync("node", [HOOK], { input: "not json", env: { ...process.env, AGENT_RULES_STATE_DIR: dir } }).toString();
-	assert.equal(out, "");
+test("a Bash pattern reads only the part of the command that runs", () => {
+	const { run } = setup(NO_MUTATION);
+	assert.equal(run(bash("cd app && npx stryker run")).permissionDecision, "deny");
+	assert.equal(run(bash("cat <<EOF > x\nhi\nEOF\nmutmut run")).permissionDecision, "deny");
+	assert.equal(run(bash("cat > a.mjs <<'EOF'\nconst MUT = /mutation|stryker|mutmut/;\nEOF\nnode a.mjs")), null);
+	assert.equal(run(bash('grep -E "x|stryker" notes.md')), null);
+	assert.equal(run(bash("echo 'run; stryker run'")), null);
+});
+
+test("a Skill pattern reads the skill name", () => {
+	const { run } = setup({ patterns: [{ id: "review-skill", tool: "Skill", match: "^(?!pstack:interrogate$).*:.*review", message: "Use pstack:interrogate for reviews." }] });
+	assert.equal(run({ session_id: "s", tool_name: "Skill", tool_input: { skill: "mattpocock-skills:code-review" } }).permissionDecision, "deny");
+	assert.equal(run({ session_id: "s", tool_name: "Skill", tool_input: { skill: "pstack:interrogate" } }), null);
+});
+
+test("Codex spawn calls are judged like Agent and count rounds by task_name, ignoring an encrypted message", () => {
+	const { run, age } = setup({ maxReviewRoundsPerPr: 1 });
+	const call = { session_id: "c", tool_name: "collaborationspawn_agent", tool_input: { task_name: "review_PR_44", message: "gAAAAABrEjfaXI8Of5gvDwx2iXGlo5tO-Q0SxN2CzDku25BzfxrvyCCkC7VZDRY" } };
+	assert.equal(run(call), null);
+	age();
+	assert.equal(run({ ...call, tool_name: "spawn_agent" }).permissionDecision, "deny");
+});
+
+test("broken input or a broken config never blocks, and the config error is reported", () => {
+	const { dir, run } = setup();
+	assert.equal(run(bash("pnpm test")), null);
+	assert.equal(run("not json"), null);
+	const bad = join(dir, "bad.json");
+	writeFileSync(bad, JSON.stringify({ patterns: [{ id: "x", tool: "Edit", match: "a", message: "m" }] }));
+	const r = spawnSync("node", [HOOK], { input: JSON.stringify(spawn("s", "Explore")), env: { ...process.env, AGENT_RULES_STATE_DIR: join(dir, "state"), AGENT_RULES_CONFIG: bad } });
+	assert.equal(r.status, 0);
+	assert.equal(r.stdout.toString(), "");
+	assert.match(r.stderr.toString(), /tool must be Agent, Bash or Skill/);
 });
