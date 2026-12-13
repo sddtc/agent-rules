@@ -1,19 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const HOOK = new URL("../src/hook.mjs", import.meta.url).pathname;
+const HOOK = fileURLToPath(new URL("../src/hook.mjs", import.meta.url));
 
 // A fresh state dir and user config per test. `config` is the user config file's content.
 function setup(config = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "agent-rules-"));
 	const configFile = join(dir, "config.json");
 	writeFileSync(configFile, JSON.stringify(config));
-	const run = (input) => {
-		const out = execFileSync("node", [HOOK], {
+	const run = (input, hook = HOOK) => {
+		const out = execFileSync(process.execPath, [hook], {
 			input: typeof input === "string" ? input : JSON.stringify(input),
 			env: { ...process.env, AGENT_RULES_STATE_DIR: join(dir, "state"), AGENT_RULES_CONFIG: configFile },
 		}).toString();
@@ -37,6 +38,17 @@ const spawn = (session, description, { prompt = "Review the diff.", cwd } = {}) 
 	tool_input: { description, prompt, subagent_type: "general-purpose" },
 });
 const bash = (command) => ({ session_id: "b", tool_name: "Bash", tool_input: { command } });
+
+for (const folder of ["with spaces", "中文"]) {
+	test(`the hook enforces rules when installed under "${folder}"`, (t) => {
+		const { dir, run } = setup({ maxSubagentsPerSession: 0 });
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const installed = join(realpathSync(dir), folder);
+		cpSync(dirname(HOOK), installed, { recursive: true });
+		const out = run(spawn("s", "Explore", { cwd: dir }), join(installed, "hook.mjs"));
+		assert.equal(out?.permissionDecision, "deny");
+	});
+}
 
 function gitRepo(dir) {
 	const repo = join(dir, "repo");
@@ -137,7 +149,7 @@ test("broken input or a broken config never blocks, and the config error is repo
 	assert.equal(run("not json"), null);
 	const bad = join(dir, "bad.json");
 	writeFileSync(bad, JSON.stringify({ patterns: [{ id: "x", tool: "Edit", match: "a", message: "m" }] }));
-	const r = spawnSync("node", [HOOK], { input: JSON.stringify(spawn("s", "Explore")), env: { ...process.env, AGENT_RULES_STATE_DIR: join(dir, "state"), AGENT_RULES_CONFIG: bad } });
+	const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(spawn("s", "Explore")), env: { ...process.env, AGENT_RULES_STATE_DIR: join(dir, "state"), AGENT_RULES_CONFIG: bad } });
 	assert.equal(r.status, 0);
 	assert.equal(r.stdout.toString(), "");
 	assert.match(r.stderr.toString(), /tool must be Agent, Bash or Skill/);
