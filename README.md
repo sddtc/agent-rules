@@ -55,7 +55,7 @@ git clone https://github.com/sddtc/agent-rules ~/agent-rules
     "PreToolUse": [
       {
         "matcher": "Agent|Task|Bash|Skill",
-        "hooks": [{ "type": "command", "command": "node ~/agent-rules/src/hook.mjs", "timeout": 10 }]
+        "hooks": [{ "type": "command", "command": "node \"$HOME/agent-rules/src/hook.mjs\"", "timeout": 10 }]
       }
     ]
   }
@@ -70,7 +70,7 @@ git clone https://github.com/sddtc/agent-rules ~/agent-rules
     "PreToolUse": [
       {
         "matcher": ".*",
-        "hooks": [{ "type": "command", "command": "node ~/agent-rules/src/hook.mjs", "timeout": 10 }]
+        "hooks": [{ "type": "command", "command": "node \"$HOME/agent-rules/src/hook.mjs\"", "timeout": 10 }]
       }
     ]
   }
