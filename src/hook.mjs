@@ -5,6 +5,7 @@
 import { readFileSync, writeFileSync, mkdirSync, renameSync, appendFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { judge } from "./core.mjs";
 import { loadConfig } from "./config.mjs";
 import { repoRoot } from "./repo.mjs";
@@ -87,7 +88,7 @@ function main() {
 	}
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
 		main();
 	} catch (error) {
